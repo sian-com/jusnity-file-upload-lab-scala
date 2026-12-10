@@ -76,6 +76,11 @@ upload() {
   http "$TMP/resp" -H "Authorization: Bearer ${4}" -F "file=@${1};filename=${2};type=${3}" "${BASE}/manage/faq/attach"
 }
 
+count_stored() {
+  # 保存先のファイル数（拒否した添付が保存されていないことを確かめるために使う）
+  dc exec -T app sh -c 'ls -1A "$1" 2>/dev/null | wc -l' sh "$1" | tr -d '[:space:]'
+}
+
 echo "=== [0] 対象の確認と起動待ち（${BASE}/ready） ==="
 PUBLISHED="$(dc port gateway 80 2>/dev/null || true)"
 if [ "$PUBLISHED" != "127.0.0.1:${PORT}" ]; then
@@ -156,6 +161,14 @@ expect_code "[2] 添付した画像の取得" "200"
 cmp -s "$TMP/ok.png" "$TMP/img" || fail "[2] 取得した画像の中身が送ったものと一致しません"
 echo "OK: 正しい画像は受理・取得でき、アプリが名前を生成している"
 
+# 実際の保存先を特定し（[3] でも使う）、拒否の前後でファイル数が増えないことを確かめる
+FOUND="$(dc exec -T -u 0 app find / -xdev -type f -name "$IMG_NAME" -not -path '/proc/*' 2>/dev/null || true)"
+[ -n "$FOUND" ] || fail "[2] 保存した画像がコンテナの中に見つかりません"
+[ "$(printf '%s\n' "$FOUND" | wc -l | tr -d '[:space:]')" = "1" ] || fail "[2] 保存した画像が複数の場所にあります: ${FOUND}"
+STORE_DIR="$(dirname "$FOUND")"
+BEFORE="$(count_stored "$STORE_DIR")"
+case "$BEFORE" in ''|*[!0-9]*) fail "[2] 保存先のファイル数を数えられません" ;; esac
+
 reject() {
   local label="$1"; shift
   upload "$@" "$TOKEN"
@@ -172,14 +185,13 @@ reject "上限超過（$((MAX_BYTES + 1)) バイト）"            "$TMP/over.bi
 # 認証なしでは添付できない（アップロード経路が管理セッション必須であること）
 http "$TMP/noauth" -F "file=@${TMP}/ok.png;type=image/png" "${BASE}/manage/faq/attach"
 expect_code "[2] 認証なしの添付" "401"
-echo "OK: 画像でないもの・条件が1つでも違うもの・認証なしは拒否"
+AFTER="$(count_stored "$STORE_DIR")"
+echo "STORED_FILES: before=${BEFORE} after=${AFTER}"
+[ "$BEFORE" = "$AFTER" ] || fail "[2] 拒否したはずの添付が保存されています（before=${BEFORE} after=${AFTER}）"
+echo "OK: 画像でないもの・条件が1つでも違うもの・認証なしは拒否され、保存もされない"
 echo ""
 
 echo "=== [3] 配信・実行層：保存先は ${APP_DIR} の外にあり、置かれた .labx は解釈されずそのまま返る ==="
-FOUND="$(dc exec -T -u 0 app find / -xdev -type f -name "$IMG_NAME" -not -path '/proc/*' 2>/dev/null || true)"
-[ -n "$FOUND" ] || fail "[3] 保存した画像がコンテナの中に見つかりません"
-[ "$(printf '%s\n' "$FOUND" | wc -l | tr -d '[:space:]')" = "1" ] || fail "[3] 保存した画像が複数の場所にあります: ${FOUND}"
-STORE_DIR="$(dirname "$FOUND")"
 echo "STORE_DIR:${STORE_DIR}"
 case "$STORE_DIR" in
   "$APP_DIR"|"$APP_DIR"/*) fail "[3] 保存先が ${APP_DIR} の中にあります: ${STORE_DIR}" ;;
@@ -308,6 +320,34 @@ body = json.dumps(d, ensure_ascii=False)
 if "山田 太郎" in body or "090-0000-0011" in body:
     sys.exit("FAIL: 公開FAQに氏名・電話が含まれています")
 print("OK: 自テナントの公開FAQ（問いと答えのみ）が取得できる")
+PY
+echo ""
+
+echo "=== [ネットワーク] ホスト公開は gateway の 127.0.0.1:${PORT} のみ、app/db はホストポートなし、db は内部網のみ ==="
+API_CID="$(dc ps -q app)"
+DB_CID="$(dc ps -q db)"
+GW_CID="$(dc ps -q gateway)"
+[ -n "$API_CID" ] && [ -n "$DB_CID" ] && [ -n "$GW_CID" ] || fail "[ネットワーク] コンテナIDを取得できません"
+python3 - "$API_CID" "$DB_CID" "$GW_CID" "$PORT" <<'PY' || fail "[ネットワーク] 公開範囲が期待と違います"
+import json, subprocess, sys
+api, db, gw, port = sys.argv[1:5]
+def ports(cid):
+    out = subprocess.check_output(["docker", "inspect", "-f", "{{json .NetworkSettings.Ports}}", cid], text=True)
+    return json.loads(out or "{}")
+def nets(cid):
+    out = subprocess.check_output(["docker", "inspect", "-f", "{{json .NetworkSettings.Networks}}", cid], text=True)
+    return sorted((json.loads(out or "{}")).keys())
+if any(v for v in ports(api).values()):
+    sys.exit(f"app にホスト公開ポートがあります: {ports(api)}")
+if any(v for v in ports(db).values()):
+    sys.exit(f"db にホスト公開ポートがあります: {ports(db)}")
+gw80 = ports(gw).get("80/tcp") or []
+if len(gw80) != 1 or gw80[0].get("HostIp") != "127.0.0.1" or gw80[0].get("HostPort") != port:
+    sys.exit(f"gateway のホスト公開が 127.0.0.1:{port} ではありません: {ports(gw)}")
+db_nets = [n.rsplit("_", 1)[-1] for n in nets(db)]
+if any(n == "frontend" for n in db_nets) or not any(n == "backend" for n in db_nets):
+    sys.exit(f"db が内部網(backend)のみに属していません: {nets(db)}")
+print(f"OK: gateway=127.0.0.1:{port} のみ公開、app/db はホストポートなし、db は {nets(db)}")
 PY
 echo ""
 
