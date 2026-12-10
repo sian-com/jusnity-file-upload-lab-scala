@@ -1,4 +1,4 @@
-name: jusnity-upload-lab-faq-main
+name: jusnity-upload-lab-faq-solution
 
 services:
   db:
@@ -9,8 +9,10 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d faq_portal"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d faq_portal"]
       interval: 2s
       timeout: 3s
       retries: 15
@@ -26,6 +28,9 @@ services:
     # app は外部へポートを出さない（入口は gateway だけ）
     expose:
       - "8000"
+    networks:
+      - frontend
+      - backend
 
   gateway:
     image: nginx:1.27-alpine
@@ -35,3 +40,10 @@ services:
       - app
     ports:
       - "127.0.0.1:${LAB_PORT:-18240}:80"
+    networks:
+      - frontend
+
+networks:
+  frontend:
+  backend:
+    internal: true
